@@ -1,7 +1,7 @@
 # FB2 Silero Audiobook — локальная озвучка русских книг
 <img width="1073" height="849" alt="image" src="https://github.com/user-attachments/assets/fcabce4c-673c-454e-aa61-da3aced06812" />
 
-
+Исправлены ошибки при работе в Windows. Добавлена возможность конвертировать в m4b. Возможность выбора битрейта.
 
 *Offline Russian FB2-to-MP3 audiobook generator powered by Silero TTS v5.5.*
 
