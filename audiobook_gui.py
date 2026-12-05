@@ -137,6 +137,9 @@ def build_pipeline_config(
     language: str,
     backend: str,
     voice: str,
+    output_format: str = "mp3",
+    m4b_bitrate: int = 57,
+    mp3_bitrate: int = 192,
 ) -> AppConfig:
     """Собрать конфигурацию существующего backend для минимального GUI."""
     comment_config = CommentConfig(
@@ -163,6 +166,9 @@ def build_pipeline_config(
         lang=language,
         chapter_start=0,
         chapter_end=0,
+        output_format=output_format,
+        m4b_bitrate=m4b_bitrate,
+        mp3_bitrate=mp3_bitrate,
         comment_config=comment_config,
         tts_config=tts_config,
     )
@@ -188,8 +194,6 @@ class AudiobookGeneratorGUI:
         self._shown_progress = 0.0
         self._last_logged_worker_status: Optional[str] = None
         self.close_after_worker = False
-        self.cuda_visible_devices_was_set = "CUDA_VISIBLE_DEVICES" in os.environ
-        self.initial_cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
 
         self.root.title("Audiobook Generator")
         self.root.geometry("860x650")
@@ -214,10 +218,16 @@ class AudiobookGeneratorGUI:
         )
         self.voice_var = tk.StringVar()
         self.use_gpu_var = tk.BooleanVar(value=self.settings.use_gpu)
+        self.output_format_var = tk.StringVar(
+            value="M4B (с главами)" if self.settings.output_format == "m4b" else "MP3"
+        )
+        self.m4b_bitrate_var = tk.StringVar(value=str(self.settings.m4b_bitrate))
+        self.mp3_bitrate_var = tk.StringVar(value=str(self.settings.mp3_bitrate))
 
         self._create_widgets()
         self._refresh_voices()
         self._refresh_gpu_state()
+        self._on_format_changed()
         self.root.after(100, self._poll_events)
 
     def _configure_fonts(self) -> None:
@@ -245,7 +255,7 @@ class AudiobookGeneratorGUI:
         main = ttk.Frame(self.root, padding=20)
         main.pack(fill="both", expand=True)
         main.columnconfigure(1, weight=1)
-        main.rowconfigure(7, weight=1)
+        main.rowconfigure(10, weight=1)
 
         ttk.Label(
             main,
@@ -323,12 +333,48 @@ class AudiobookGeneratorGUI:
             variable=self.use_gpu_var,
         )
         self.gpu_check.grid(
-            row=6, column=0, columnspan=3, sticky="w", pady=(8, 12)
+            row=6, column=0, columnspan=3, sticky="w", pady=(8, 6)
         )
+
+        ttk.Label(main, text="Формат выхода:").grid(
+            row=7, column=0, sticky="w", padx=(0, 12), pady=6
+        )
+        format_box = ttk.Combobox(
+            main,
+            textvariable=self.output_format_var,
+            values=("MP3", "M4B (с главами)"),
+            state="readonly",
+        )
+        format_box.grid(row=7, column=1, columnspan=2, sticky="ew", pady=6)
+        format_box.bind("<<ComboboxSelected>>", self._on_format_changed)
+
+        self.m4b_bitrate_label = ttk.Label(main, text="Битрейт M4B (kbps):")
+        self.m4b_bitrate_label.grid(
+            row=8, column=0, sticky="w", padx=(0, 12), pady=6
+        )
+        self.m4b_bitrate_box = ttk.Combobox(
+            main,
+            textvariable=self.m4b_bitrate_var,
+            values=("32", "48", "57", "64", "80", "96", "128"),
+            state="readonly",
+        )
+        self.m4b_bitrate_box.grid(row=8, column=1, columnspan=2, sticky="ew", pady=6)
+
+        self.mp3_bitrate_label = ttk.Label(main, text="Битрейт MP3 (kbps):")
+        self.mp3_bitrate_label.grid(
+            row=9, column=0, sticky="w", padx=(0, 12), pady=6
+        )
+        self.mp3_bitrate_box = ttk.Combobox(
+            main,
+            textvariable=self.mp3_bitrate_var,
+            values=("64", "96", "128", "160", "192", "256", "320"),
+            state="readonly",
+        )
+        self.mp3_bitrate_box.grid(row=9, column=1, columnspan=2, sticky="ew", pady=6)
 
         log_frame = ttk.LabelFrame(main, text="Статус / лог", padding=8)
         log_frame.grid(
-            row=7, column=0, columnspan=3, sticky="nsew", pady=(0, 12)
+            row=10, column=0, columnspan=3, sticky="nsew", pady=(0, 12)
         )
         log_frame.columnconfigure(0, weight=1)
         log_frame.rowconfigure(0, weight=1)
@@ -347,12 +393,12 @@ class AudiobookGeneratorGUI:
             maximum=100,
         )
         self.progress.grid(
-            row=8, column=0, columnspan=3, sticky="ew", pady=(0, 12)
+            row=11, column=0, columnspan=3, sticky="ew", pady=(0, 12)
         )
 
         button_frame = ttk.Frame(main)
         button_frame.grid(
-            row=9, column=0, columnspan=3, sticky="ew"
+            row=12, column=0, columnspan=3, sticky="ew"
         )
         button_frame.columnconfigure(0, weight=1)
 
@@ -409,6 +455,22 @@ class AudiobookGeneratorGUI:
     def _on_voice_source_changed(self, _event=None) -> None:
         self._refresh_voices()
         self._refresh_gpu_state()
+
+    def _on_format_changed(self, _event=None) -> None:
+        """Обновление видимости полей битрейта в зависимости от формата."""
+        format_label = self.output_format_var.get()
+        is_m4b = "M4B" in format_label
+
+        if is_m4b:
+            self.m4b_bitrate_label.grid(row=8, column=0, sticky="w", padx=(0, 12), pady=6)
+            self.m4b_bitrate_box.grid(row=8, column=1, columnspan=2, sticky="ew", pady=6)
+            self.mp3_bitrate_label.grid_remove()
+            self.mp3_bitrate_box.grid_remove()
+        else:
+            self.m4b_bitrate_label.grid_remove()
+            self.m4b_bitrate_box.grid_remove()
+            self.mp3_bitrate_label.grid(row=8, column=0, sticky="w", padx=(0, 12), pady=6)
+            self.mp3_bitrate_box.grid(row=8, column=1, columnspan=2, sticky="ew", pady=6)
 
     def get_current_voice_code(self) -> str:
         """Получить строковый код текущего выбранного голоса (например, 'xenia' или 'eugene')."""
@@ -529,17 +591,33 @@ class AudiobookGeneratorGUI:
         self.settings.main_gender = gender
         self.settings.comment_gender = gender
         self.settings.use_gpu = self.use_gpu_var.get()
+
+        # Определяем формат выхода
+        format_label = self.output_format_var.get()
+        output_format = "m4b" if "M4B" in format_label else "mp3"
+        self.settings.output_format = output_format
+
+        # Сохраняем битрейт M4B
+        try:
+            self.settings.m4b_bitrate = int(self.m4b_bitrate_var.get())
+        except ValueError:
+            self.settings.m4b_bitrate = 57
+
+        # Сохраняем битрейт MP3
+        try:
+            self.settings.mp3_bitrate = int(self.mp3_bitrate_var.get())
+        except ValueError:
+            self.settings.mp3_bitrate = 192
+
         save_settings(self.settings)
 
         if backend == "silero":
-            if not self.use_gpu_var.get():
-                os.environ["CUDA_VISIBLE_DEVICES"] = ""
-            elif self.cuda_visible_devices_was_set:
-                os.environ["CUDA_VISIBLE_DEVICES"] = (
-                    self.initial_cuda_visible_devices or ""
-                )
-            else:
+            if self.use_gpu_var.get():
+                # Включаем GPU - удаляем ограничение
                 os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                # Выключаем GPU - скрываем все устройства
+                os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
         config = build_pipeline_config(
             self.settings,
@@ -548,6 +626,9 @@ class AudiobookGeneratorGUI:
             language,
             backend,
             voice,
+            output_format,
+            self.settings.m4b_bitrate,
+            self.settings.mp3_bitrate,
         )
         diagnostics = RunDiagnostics(
             book_path,
@@ -803,18 +884,22 @@ class AudiobookGeneratorGUI:
         if self.last_result_path is None:
             return
         try:
-            process = subprocess.Popen(
-                ["xdg-open", str(self.last_result_path.parent)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-            threading.Thread(
-                target=self._watch_folder_opener,
-                args=(process,),
-                daemon=True,
-            ).start()
+            folder_path = str(self.last_result_path.parent)
+            if os.name == "nt":  # Windows
+                os.startfile(folder_path)
+            else:  # Linux/macOS
+                process = subprocess.Popen(
+                    ["xdg-open", folder_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                threading.Thread(
+                    target=self._watch_folder_opener,
+                    args=(process,),
+                    daemon=True,
+                ).start()
         except OSError as exc:
             messagebox.showerror(
                 "Ошибка",
