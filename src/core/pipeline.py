@@ -42,6 +42,9 @@ class AppConfig:
     lang: str = "ru"
     chapter_start: int = 0  # 0 = с начала
     chapter_end: int = 0    # 0 = до конца
+    output_format: str = "mp3"  # mp3 или m4b
+    m4b_bitrate: int = 57  # битрейт M4B в kbps
+    mp3_bitrate: int = 192  # битрейт MP3 в kbps
 
     # Комментарии
     comment_config: CommentConfig = field(default_factory=CommentConfig)
@@ -406,7 +409,8 @@ class Pipeline:
                     progress.CHAPTERS_END,
                 )
 
-                output_filename = f"{book.metadata.title}.mp3"
+                output_ext = ".m4b" if self.config.output_format == "m4b" else ".mp3"
+                output_filename = f"{book.metadata.title}{output_ext}"
                 # Очищаем имя файла от недопустимых символов
                 output_filename = "".join(
                     c for c in output_filename
@@ -417,7 +421,7 @@ class Pipeline:
                 self.config.output_dir.mkdir(parents=True, exist_ok=True)
                 fd, partial_name = tempfile.mkstemp(
                     prefix=f".{output_filename}.",
-                    suffix=".partial.mp3",
+                    suffix=f".partial{output_ext}",
                     dir=self.config.output_dir,
                 )
                 os.close(fd)
@@ -430,6 +434,8 @@ class Pipeline:
                     )
 
                 final_started = time.perf_counter()
+                # Собираем названия глав для M4B
+                chapter_titles = [chapter.title for chapter in chapters_to_process]
                 with self._diagnostic_stage(
                     "final_assembly",
                     items=len(self._chapter_audio_paths),
@@ -443,6 +449,10 @@ class Pipeline:
                         partial_output_path,
                         progress_callback=assembly_progress,
                         cancel_event=cancel_event,
+                        output_format=self.config.output_format,
+                        chapter_titles=chapter_titles,
+                        m4b_bitrate=self.config.m4b_bitrate,
+                        mp3_bitrate=self.config.mp3_bitrate,
                     )
                 final_ffmpeg_seconds = max(
                     0.0, time.perf_counter() - final_started,

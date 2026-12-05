@@ -1,3 +1,4 @@
+
 """
 Модуль парсинга FB2-файлов.
 Извлекает структуру глав, метаданные и очищает текст от нетекстовых элементов.
@@ -9,7 +10,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 import defusedxml.ElementTree as ET
 
@@ -21,7 +22,7 @@ class BookMetadata:
     """Метаданные книги."""
     title: str = ""
     author: str = ""
-    lang: str = "ru"  # ru, en, ja, zh
+    lang: str = "ru"
 
 
 @dataclass
@@ -39,41 +40,28 @@ class ParsedBook:
 
 
 class FB2Parser:
-    """Парсер FB2-файлов.
+    """Парсер FB2-файлов."""
 
-    Пример использования:
-        parser = FB2Parser()
-        book = parser.parse("book.fb2")
-        print(book.metadata.title)  # Название книги
-        print(len(book.chapters))   # Количество глав
-    """
-
-    # Пространства имён FB2
     NS = {
         "fb": "http://www.gribuser.ru/xml/fictionbook/2.0",
         "xlink": "http://www.w3.org/1999/xlink",
     }
 
-    # Теги, которые нужно удалить из текста
     REMOVE_TAGS = {
-        "image", "empty-line", "poem", "subtitle",
-        "epigraph", "cite", "stanza", "v",
+        "image",
+        "empty-line",
+        "poem",
+        "subtitle",
+        "epigraph",
+        "cite",
+        "stanza",
+        "v",
     }
 
     def parse(self, path: Path | str) -> ParsedBook:
-        """Парсинг FB2-файла.
-
-        Args:
-            path: Путь к FB2-файлу.
-
-        Returns:
-            ParsedBook с метаданными и главами.
-
-        Raises:
-            FileNotFoundError: Если файл не найден.
-            ValueError: Если файл не является валидным FB2.
-        """
+        """Парсинг FB2-файла."""
         path = Path(path)
+
         if not path.exists():
             raise FileNotFoundError(f"Файл не найден: {path}")
 
@@ -85,7 +73,6 @@ class FB2Parser:
         except ET.ParseError as e:
             raise ValueError(f"Ошибка парсинга XML: {e}")
 
-        # Определяем, используется ли пространство имён
         has_ns = "{" in root.tag
         ns = self.NS if has_ns else {}
 
@@ -94,130 +81,322 @@ class FB2Parser:
 
         logger.info(
             "Завершён парсинг: '%s' (%s), глав: %d",
-            metadata.title, metadata.lang, len(chapters),
+            metadata.title,
+            metadata.lang,
+            len(chapters),
         )
+
+        # Диагностика первых абзацев распознанных глав.
+        for chapter_index, chapter in enumerate(chapters[:5]):
+            logger.info(
+                "FB2 PARSER: глава %d, название=%r, абзацев=%d",
+                chapter_index,
+                chapter.title,
+                len(chapter.paragraphs),
+            )
+
+            for paragraph_index, paragraph in enumerate(
+                chapter.paragraphs[:5]
+            ):
+                logger.info(
+                    "FB2 PARSER: глава %d, абзац %d: %s",
+                    chapter_index,
+                    paragraph_index,
+                    paragraph[:300],
+                )
 
         return ParsedBook(metadata=metadata, chapters=chapters)
 
-    def _parse_metadata(self, root: ET.Element, ns: dict) -> BookMetadata:
+    @staticmethod
+    def _tag(element: ET.Element) -> str:
+        """Получить имя XML-тега без пространства имён."""
+        return element.tag.split("}")[-1] if "}" in element.tag else element.tag
+
+    def _parse_metadata(
+        self,
+        root: ET.Element,
+        ns: dict,
+    ) -> BookMetadata:
         """Извлечение метаданных из FB2."""
         metadata = BookMetadata()
 
-        title_info = root.find(".//fb:title-info", ns) if ns else root.find(".//title-info")
+        title_info = (
+            root.find(".//fb:title-info", ns)
+            if ns
+            else root.find(".//title-info")
+        )
+
         if title_info is None:
             logger.warning("Не найден блок title-info")
             return metadata
 
-        # Название
-        title_elem = title_info.find("fb:book-title", ns) if ns else title_info.find("book-title")
+        title_elem = (
+            title_info.find("fb:book-title", ns)
+            if ns
+            else title_info.find("book-title")
+        )
+
         if title_elem is not None and title_elem.text:
             metadata.title = title_elem.text.strip()
 
-        # Автор
-        author = title_info.find("fb:author", ns) if ns else title_info.find("author")
+        author = (
+            title_info.find("fb:author", ns)
+            if ns
+            else title_info.find("author")
+        )
+
         if author is not None:
-            first_name = self._get_text(author, "fb:first-name", ns) if ns else self._get_text(author, "first-name", {})
-            last_name = self._get_text(author, "fb:last-name", ns) if ns else self._get_text(author, "last-name", {})
+            first_name = self._get_text(
+                author,
+                "fb:first-name" if ns else "first-name",
+                ns,
+            )
+            last_name = self._get_text(
+                author,
+                "fb:last-name" if ns else "last-name",
+                ns,
+            )
             metadata.author = f"{first_name} {last_name}".strip()
 
-        # Язык
-        lang_elem = title_info.find("fb:lang", ns) if ns else title_info.find("lang")
+        lang_elem = (
+            title_info.find("fb:lang", ns)
+            if ns
+            else title_info.find("lang")
+        )
+
         if lang_elem is not None and lang_elem.text:
             metadata.lang = lang_elem.text.strip().lower()[:2]
 
         return metadata
 
-    def _parse_chapters(self, root: ET.Element, ns: dict) -> List[Chapter]:
-        """Извлечение глав из FB2."""
+    def _parse_chapters(
+        self,
+        root: ET.Element,
+        ns: dict,
+    ) -> List[Chapter]:
+        """Извлечение глав из FB2 с сохранением текста вне секций."""
         chapters: List[Chapter] = []
 
-        # Ищем body (основной текст)
-        body = root.find("fb:body", ns) if ns else root.find("body")
+        body = (
+            root.find("fb:body", ns)
+            if ns
+            else root.find("body")
+        )
+
         if body is None:
             logger.warning("Не найден блок body")
             return chapters
 
-        # Ищем секции (главы)
-        sections = body.findall("fb:section", ns) if ns else body.findall("section")
+        sections = [
+            child
+            for child in body
+            if self._tag(child) == "section"
+        ]
+
+        # ВАЖНО:
+        # В FB2 текст может находиться непосредственно внутри body,
+        # до первой section. Раньше этот текст полностью терялся,
+        # если в body присутствовала хотя бы одна section.
+        body_paragraphs = self._collect_direct_paragraphs(
+            body,
+            ns,
+            skip_sections=True,
+        )
+
+        if body_paragraphs:
+            intro = Chapter(
+                title="",
+                paragraphs=body_paragraphs,
+            )
+            chapters.append(intro)
+
+            logger.info(
+                "FB2: найдено %d абзацев непосредственно в body",
+                len(body_paragraphs),
+            )
 
         if not sections:
-            # Если нет секций — весь body это одна глава
-            chapter = self._parse_section(body, ns)
+            if not chapters:
+                paragraphs = self._collect_direct_paragraphs(
+                    body,
+                    ns,
+                    skip_sections=False,
+                )
+
+                if paragraphs:
+                    chapters.append(
+                        Chapter(paragraphs=paragraphs)
+                    )
+
+            return chapters
+
+        for section_index, section in enumerate(sections):
+            chapter = self._parse_section(section, ns)
+
             if chapter.paragraphs:
                 chapters.append(chapter)
-        else:
-            for section in sections:
-                chapter = self._parse_section(section, ns)
-                if chapter.paragraphs:
-                    chapters.append(chapter)
+
+            # Обрабатываем вложенные секции как отдельные главы.
+            self._append_nested_sections(
+                section,
+                chapters,
+                ns,
+            )
 
         return chapters
 
-    def _parse_section(self, section: ET.Element, ns: dict) -> Chapter:
+    def _append_nested_sections(
+        self,
+        parent: ET.Element,
+        chapters: List[Chapter],
+        ns: dict,
+    ) -> None:
+        """Добавить вложенные секции, не дублируя их текст."""
+        for child in parent:
+            if self._tag(child) != "section":
+                continue
+
+            chapter = self._parse_section(child, ns)
+
+            if chapter.paragraphs:
+                chapters.append(chapter)
+
+            self._append_nested_sections(
+                child,
+                chapters,
+                ns,
+            )
+
+    def _parse_section(
+        self,
+        section: ET.Element,
+        ns: dict,
+    ) -> Chapter:
         """Парсинг одной секции в главу."""
         chapter = Chapter()
 
-        # Заголовок секции
-        title_elem = section.find("fb:title", ns) if ns else section.find("title")
+        title_elem = (
+            section.find("fb:title", ns)
+            if ns
+            else section.find("title")
+        )
+
         if title_elem is not None:
             chapter.title = self._get_inner_text(title_elem).strip()
 
-        # Абзацы
-        for p in section.findall(".//fb:p", ns) if ns else section.findall(".//p"):
-            # Пропускаем абзацы внутри удаляемых тегов
-            parent = p.findparent() if hasattr(p, 'findparent') else None
-            if parent is not None:
-                parent_tag = parent.tag.split("}")[-1] if "}" in parent.tag else parent.tag
-                if parent_tag in self.REMOVE_TAGS:
-                    continue
+        chapter.paragraphs = self._collect_direct_paragraphs(
+            section,
+            ns,
+            skip_sections=True,
+            skip_title=True,
+        )
 
-            text = self._get_inner_text(p).strip()
-            if text:
-                chapter.paragraphs.append(text)
+        # Убираем только повтор заголовка в начале главы.
+        if chapter.title and chapter.paragraphs:
+            normalized_title = self._normalize_heading(
+                chapter.title
+            )
 
-        # ElementTree's descendant search includes <title><p>...</p></title>.
-        # Some FB2 producers also repeat that same heading as the first body
-        # paragraph.  Keep one spoken heading, but do not deduplicate ordinary
-        # repeated paragraphs or headings repeated later in the chapter.
-        if chapter.title and len(chapter.paragraphs) > 1:
-            normalized_title = self._normalize_heading(chapter.title)
-            duplicate_end = 0
-            for paragraph in chapter.paragraphs:
-                if self._normalize_heading(paragraph) != normalized_title:
-                    break
-                duplicate_end += 1
-            if duplicate_end > 1:
-                del chapter.paragraphs[1:duplicate_end]
+            while (
+                chapter.paragraphs
+                and self._normalize_heading(
+                    chapter.paragraphs[0]
+                ) == normalized_title
+            ):
+                chapter.paragraphs.pop(0)
 
         return chapter
 
+    def _collect_direct_paragraphs(
+        self,
+        element: ET.Element,
+        ns: dict,
+        *,
+        skip_sections: bool,
+        skip_title: bool = False,
+    ) -> List[str]:
+        """
+        Собрать абзацы в исходном порядке.
+
+        Не использует findparent(), поскольку ElementTree
+        не предоставляет этот метод.
+        """
+        paragraphs: List[str] = []
+
+        def walk(node: ET.Element) -> None:
+            for child in node:
+                tag = self._tag(child)
+
+                if tag in self.REMOVE_TAGS:
+                    continue
+
+                if skip_sections and tag == "section":
+                    continue
+
+                if skip_title and tag == "title":
+                    continue
+
+                if tag == "p":
+                    text = self._get_inner_text(child).strip()
+
+                    if text:
+                        paragraphs.append(text)
+
+                    continue
+
+                walk(child)
+
+        walk(element)
+        return paragraphs
+
     @staticmethod
     def _normalize_heading(text: str) -> str:
-        """Normalize only insignificant heading decoration for comparison."""
+        """Нормализация заголовка для сравнения."""
         normalized = " ".join(text.split())
         normalized = re.sub(r"^[\s.·•]+", "", normalized)
         return normalized.casefold()
 
-    def _get_text(self, element: ET.Element, tag: str, ns: dict) -> str:
+    def _get_text(
+        self,
+        element: ET.Element,
+        tag: str,
+        ns: dict,
+    ) -> str:
         """Получение текста из дочернего элемента."""
-        child = element.find(tag, ns) if ns else element.find(tag)
+        child = (
+            element.find(tag, ns)
+            if ns
+            else element.find(tag)
+        )
+
         if child is not None and child.text:
             return child.text.strip()
+
         return ""
 
-    def _get_inner_text(self, element: ET.Element) -> str:
-        """Получение всего текста внутри элемента, включая вложенные."""
-        parts = []
+    def _get_inner_text(
+        self,
+        element: ET.Element,
+    ) -> str:
+        """Получение всего текста внутри элемента."""
+        parts: list[str] = []
         self._collect_text(element, parts)
         return "".join(parts)
 
-    def _collect_text(self, element: ET.Element, parts: list) -> None:
-        """Рекурсивный сбор текста."""
+    def _collect_text(
+        self,
+        element: ET.Element,
+        parts: list,
+    ) -> None:
+        """Рекурсивный сбор текста с исключением ненужных элементов."""
         if element.text:
             parts.append(element.text)
+
         for child in element:
-            tag = child.tag.split("}")[-1] if "}" in child.tag else child.tag
+            tag = self._tag(child)
+
             if tag not in self.REMOVE_TAGS:
                 self._collect_text(child, parts)
+
             if child.tail:
                 parts.append(child.tail)

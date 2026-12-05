@@ -33,48 +33,19 @@ _FFMPEG_ERROR_TAIL_CHARS = 4096
 
 
 class AudioAssembler:
-    """Склейка аудиофрагментов в главы и книгу через ffmpeg.
-
-    Пример использования:
-        assembler = AudioAssembler()
-        # Склейка главы
-        chapter_path = assembler.assemble_chapter(
-            segments=[("path1.wav", 0.3), ("path2.wav", 1.0)],
-            output_path=Path("chapter1.wav"),
-        )
-        # Склейка книги
-        book_path = assembler.assemble_book(
-            chapter_paths=[Path("chapter1.wav"), Path("chapter2.wav")],
-            output_path=Path("book.mp3"),
-        )
-    """
+    """Склейка аудиофрагментов в главы и книгу через ffmpeg."""
 
     def __init__(self, sample_rate: int = 22050):
-        """Инициализация AudioAssembler.
-
-        Args:
-            sample_rate: Частота дискретизации для выходных WAV-файлов.
-                По умолчанию 22050 Гц — стандартная частота моделей Piper TTS.
-                Edge TTS (через ffmpeg) будет передискретизирован под эту частоту
-                при склейке, что обеспечивает консистентность всех аудиофрагментов
-                и предотвращает белый шум из-за mismatch в ffmpeg concat demuxer.
-        """
         self.sample_rate = sample_rate
         self._ffmpeg = self._find_ffmpeg()
         self._audio_probe_warnings: set[str] = set()
 
-    # ── helpers ────────────────────────────────────────────────
-
     @staticmethod
     def _find_ffmpeg() -> str:
-        """Поиск ffmpeg в PATH."""
         exe = shutil.which("ffmpeg")
         if exe is None:
             raise RuntimeError(
                 "ffmpeg не найден. Установите ffmpeg:\n"
-                "  sudo apt install ffmpeg          # Debian/Ubuntu\n"
-                "  sudo dnf install ffmpeg          # Fedora\n"
-                "  brew install ffmpeg              # macOS\n"
                 "  winget install ffmpeg            # Windows"
             )
         return exe
@@ -90,7 +61,6 @@ class AudioAssembler:
         cancel_event: Optional[threading.Event] = None,
         **kwargs,
     ) -> None:
-        """Запуск ffmpeg с логированием."""
         self._check_canceled(cancel_event)
         cmd = [self._ffmpeg] + args
         logger.debug("ffmpeg: %s", " ".join(str(a) for a in cmd))
@@ -109,9 +79,7 @@ class AudioAssembler:
                     except sp.TimeoutExpired:
                         process.kill()
                         _, stderr_bytes = process.communicate()
-                    raise PipelineCanceledError(
-                        "Обработка отменена пользователем"
-                    )
+                    raise PipelineCanceledError("Обработка отменена пользователем")
         except BaseException:
             if process.poll() is None:
                 process.terminate()
@@ -127,13 +95,8 @@ class AudioAssembler:
             logger.error("ffmpeg error (code %d): %s", process.returncode, stderr)
             stderr_tail = stderr[-_FFMPEG_ERROR_TAIL_CHARS:]
             if len(stderr) > len(stderr_tail):
-                stderr_tail = (
-                    "[начало stderr опущено; показан диагностический хвост]\n"
-                    + stderr_tail
-                )
-            raise RuntimeError(
-                f"Ошибка ffmpeg (код {process.returncode}): {stderr_tail}"
-            )
+                stderr_tail = "[начало stderr опущено; показан диагностический хвост]\n" + stderr_tail
+            raise RuntimeError(f"Ошибка ffmpeg (код {process.returncode}): {stderr_tail}")
 
     def _make_silence(
         self,
@@ -141,8 +104,6 @@ class AudioAssembler:
         duration_sec: float,
         cancel_event: Optional[threading.Event] = None,
     ) -> Path:
-        """Создание WAV-файла с тишиной заданной длительности."""
-        duration_ms = int(duration_sec * 1000)
         self._run_ffmpeg([
             "-f", "lavfi",
             "-i", f"anullsrc=r={self.sample_rate}:cl=mono",
@@ -152,94 +113,111 @@ class AudioAssembler:
         ], cancel_event=cancel_event)
         return path
 
-    # ── public API ─────────────────────────────────────────────
-
     def assemble_chapter(
         self,
         segments: List[Tuple[Path, float]],
         output_path: Path,
         cancel_event: Optional[threading.Event] = None,
     ) -> Path:
-        """Склейка аудиофрагментов в главу.
-
-        Все входные файлы и паузы декодируются/создаются в одном filter graph
-        ffmpeg и склеиваются в WAV (PCM s16le, 1ch, sample_rate Гц). Это сохраняет
-        нормализацию кодеков без отдельного запуска ffmpeg для каждого сегмента
-        и каждой паузы.
-
-        Args:
-            segments: Список кортежей (путь_к_аудио, пауза_перед_в_сек).
-            output_path: Путь для сохранения готовой главы.
-
-        Returns:
-            Путь к готовому аудиофайлу главы.
-        """
         logger.info("Склейка главы: %d фрагментов", len(segments))
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
+        # На Windows CreateProcess ограничивает длину командной строки.
+        # Небольшие чанки уменьшают число -i и длину аргументов ffmpeg.
+        chunk_size = 8
+
         with tempfile.TemporaryDirectory(prefix="chapter_") as tmp_dir:
             tmp_root = Path(tmp_dir)
-            input_args: List[str] = []
-            filters: List[str] = []
-            concat_inputs: List[str] = []
-            input_index = 0
+            chunk_files = []
+            
+            for i in range(0, len(segments), chunk_size):
+                chunk_segments = segments[i:i + chunk_size]
+                chunk_output = tmp_root / f"chunk_{i:04d}.wav"
+                
+                input_args: List[str] = []
+                filters: List[str] = []
+                concat_inputs: List[str] = []
+                input_index = 0
 
-            previous_edge = None
-            for idx, (audio_path, target) in enumerate(segments):
-                self._check_canceled(cancel_event)
-                current_edge = read_edge_silence(audio_path)
-                pause = required_padding(target, previous_edge, current_edge)
-                # Express padding as an integer number of output samples. Besides
-                # making boundaries sample-accurate, this removes sub-sample
-                # floating-point residues such as 5.55e-17. FFmpeg's duration
-                # parser rejects that scientific notation during filter setup.
-                pause_samples = max(0, round(pause * self.sample_rate))
-                if pause_samples > 0:
-                    pause_label = f"pause_{idx}"
+                previous_edge = None
+                for idx, (audio_path, target) in enumerate(chunk_segments):
+                    self._check_canceled(cancel_event)
+                    current_edge = read_edge_silence(audio_path)
+                    pause = required_padding(target, previous_edge, current_edge)
+                    pause_samples = max(0, round(pause * self.sample_rate))
+                    if pause_samples > 0:
+                        pause_label = f"pause_{idx}"
+                        filters.append(
+                            f"anullsrc=r={self.sample_rate}:cl=mono,"
+                            f"atrim=end_sample={pause_samples},asetpts=PTS-STARTPTS"
+                            f"[{pause_label}]"
+                        )
+                        concat_inputs.append(f"[{pause_label}]")
+
+                    if not audio_path.exists():
+                        logger.warning("Файл не найден: %s", audio_path)
+                        continue
+
+                    input_args.extend(["-i", str(audio_path)])
+                    audio_label = f"segment_{idx}"
                     filters.append(
-                        f"anullsrc=r={self.sample_rate}:cl=mono,"
-                        f"atrim=end_sample={pause_samples},asetpts=PTS-STARTPTS"
-                        f"[{pause_label}]"
+                        f"[{input_index}:a:0]"
+                        f"aformat=sample_fmts=s16:sample_rates={self.sample_rate}:"
+                        f"channel_layouts=mono,asetpts=PTS-STARTPTS[{audio_label}]"
                     )
-                    concat_inputs.append(f"[{pause_label}]")
+                    concat_inputs.append(f"[{audio_label}]")
+                    input_index += 1
+                    previous_edge = current_edge
 
-                if not audio_path.exists():
-                    logger.warning("Файл не найден: %s", audio_path)
+                if not concat_inputs:
                     continue
 
-                input_args.extend(["-i", str(audio_path)])
-                audio_label = f"segment_{idx}"
                 filters.append(
-                    f"[{input_index}:a:0]"
-                    f"aformat=sample_fmts=s16:sample_rates={self.sample_rate}:"
-                    f"channel_layouts=mono,asetpts=PTS-STARTPTS[{audio_label}]"
+                    "".join(concat_inputs)
+                    + f"concat=n={len(concat_inputs)}:v=0:a=1[chapter]"
                 )
-                concat_inputs.append(f"[{audio_label}]")
-                input_index += 1
-                previous_edge = current_edge
+                filter_graph = ";\n".join(filters)
 
-            if not concat_inputs:
+                # Не передаём большой filter graph через командную строку:
+                # на Windows это может приводить к WinError 206.
+                filter_script = tmp_root / f"filter_{i:04d}.txt"
+                filter_script.write_text(filter_graph, encoding="utf-8")
+
+                self._check_canceled(cancel_event)
+                self._run_ffmpeg([
+                    *input_args,
+                    "-filter_complex_script", str(filter_script),
+                    "-map", "[chapter]",
+                    "-acodec", "pcm_s16le",
+                    "-ac", "1",
+                    "-ar", str(self.sample_rate),
+                    "-y", str(chunk_output),
+                ], cancel_event=cancel_event)
+                chunk_files.append(chunk_output)
+
+            if not chunk_files:
                 raise FileNotFoundError("Нет ни одного валидного аудиофайла для склейки главы")
 
-            filters.append(
-                "".join(concat_inputs)
-                + f"concat=n={len(concat_inputs)}:v=0:a=1[chapter]"
-            )
-            filter_graph = ";\n".join(filters)
+            if len(chunk_files) == 1:
+                shutil.copy2(chunk_files[0], output_path)
+            else:
+                list_file = tmp_root / "chunk_list.txt"
+                with open(list_file, "w", encoding="utf-8") as f:
+                    for p in chunk_files:
+                        f.write(f"file '{p.resolve()}'\n")
 
-            self._check_canceled(cancel_event)
-            self._run_ffmpeg([
-                *input_args,
-                "-filter_complex", filter_graph,
-                "-map", "[chapter]",
-                "-acodec", "pcm_s16le",
-                "-ac", "1",
-                "-ar", str(self.sample_rate),
-                "-y", str(output_path),
-            ], cancel_event=cancel_event)
+                self._check_canceled(cancel_event)
+                self._run_ffmpeg([
+                    "-f", "concat",
+                    "-safe", "0",
+                    "-i", str(list_file),
+                    "-acodec", "pcm_s16le",
+                    "-ac", "1",
+                    "-ar", str(self.sample_rate),
+                    "-y", str(output_path),
+                ], cancel_event=cancel_event)
 
         self._check_canceled(cancel_event)
-        # Получаем длительность через ffprobe
         duration = self.get_audio_duration(output_path)
         chapter_edge = measure_wav_edge_silence(output_path)
         if chapter_edge is not None:
@@ -254,22 +232,12 @@ class AudioAssembler:
         chapter_pause: float = CHAPTER_TARGET_FINAL_SILENCE,
         progress_callback: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        output_format: str = "mp3",
+        chapter_titles: Optional[List[str]] = None,
+        m4b_bitrate: int = 57,
+        mp3_bitrate: int = 192,
     ) -> Path:
-        """Склейка глав в финальную аудиокнигу.
-
-        Args:
-            chapter_paths: Список путей к аудиофайлам глав.
-            output_path: Путь для сохранения финального MP3.
-            chapter_pause: Целевая итоговая пауза между главами в секундах.
-            progress_callback: Колбэк прогресса (текущая глава, всего).
-
-        Returns:
-            Путь к финальному MP3-файлу.
-        """
-        logger.info(
-            "Склейка книги: %d глав -> %s",
-            len(chapter_paths), output_path,
-        )
+        logger.info("Склейка книги: %d глав -> %s (%s)", len(chapter_paths), output_path, output_format)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         with tempfile.TemporaryDirectory(prefix="book_") as tmp_dir:
@@ -277,15 +245,13 @@ class AudioAssembler:
             file_list_paths: List[Path] = []
             total = len(chapter_paths)
             previous_edge = None
+            chapter_durations: List[float] = []
 
             for i, chapter_path in enumerate(chapter_paths):
                 self._check_canceled(cancel_event)
                 current_edge = read_edge_silence(chapter_path)
                 pause = required_padding(
-                    chapter_pause,
-                    previous_edge,
-                    current_edge,
-                    fallback_padding=1.5,
+                    chapter_pause, previous_edge, current_edge, fallback_padding=1.5,
                 )
                 if i > 0 and pause > 0:
                     silence_path = tmp_root / f"pause_{i}.wav"
@@ -297,6 +263,7 @@ class AudioAssembler:
                     continue
 
                 file_list_paths.append(chapter_path)
+                chapter_durations.append(self.get_audio_duration(chapter_path))
                 previous_edge = current_edge
 
                 if progress_callback:
@@ -305,13 +272,11 @@ class AudioAssembler:
             if not file_list_paths:
                 raise FileNotFoundError("Нет ни одной валидной главы для склейки книги")
 
-            # Создаём файл-список для ffmpeg concat demuxer
             list_file = tmp_root / "filelist.txt"
             with open(list_file, "w", encoding="utf-8") as f:
                 for p in file_list_paths:
                     f.write(f"file '{p.resolve()}'\n")
 
-            # Конвертируем всё в WAV (чтобы concat работал с одинаковым кодеком)
             merged_wav = tmp_root / "merged.wav"
             self._check_canceled(cancel_event)
             self._run_ffmpeg([
@@ -324,49 +289,77 @@ class AudioAssembler:
                 "-y", str(merged_wav),
             ], cancel_event=cancel_event)
 
-            # Финальное кодирование в MP3
             self._check_canceled(cancel_event)
-            self._run_ffmpeg([
-                "-i", str(merged_wav),
-                "-codec:a", "libmp3lame",
-                "-b:a", "192k",
-                "-q:a", "0",
-                "-y", str(output_path),
-            ], cancel_event=cancel_event)
+            if output_format == "m4b":
+                self._run_ffmpeg_m4b(
+                    merged_wav, output_path, chapter_durations, chapter_titles, m4b_bitrate, cancel_event
+                )
+            else:
+                self._run_ffmpeg([
+                    "-i", str(merged_wav),
+                    "-codec:a", "libmp3lame",
+                    "-b:a", f"{mp3_bitrate}k",
+                    "-q:a", "0",
+                    "-y", str(output_path),
+                ], cancel_event=cancel_event)
 
         self._check_canceled(cancel_event)
         duration_min = self.get_audio_duration(output_path) / 60
-        logger.info(
-            "Аудиокнига сохранена: %s (%.1f мин)",
-            output_path, duration_min,
-        )
-
+        logger.info("Аудиокнига сохранена: %s (%.1f мин)", output_path, duration_min)
         return output_path
 
-    def cleanup_temp_files(self, temp_dir: Path):
-        """Удаление временных файлов.
+    def _run_ffmpeg_m4b(
+        self,
+        input_path: Path,
+        output_path: Path,
+        chapter_durations: List[float],
+        chapter_titles: Optional[List[str]],
+        m4b_bitrate: int = 57,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        """Создание M4B файла с главами (AAC codec)."""
+        self._check_canceled(cancel_event)
 
-        Args:
-            temp_dir: Директория с временными файлами.
-        """
+        # Создаем файл метаданных глав в формате FFmpeg metadata
+        metadata_file = input_path.parent / "chapters.txt"
+        current_time = 0.0
+
+        with open(metadata_file, "w", encoding="utf-8") as f:
+            f.write(";FFMETADATA\n")
+            for i, duration in enumerate(chapter_durations):
+                title = chapter_titles[i] if chapter_titles and i < len(chapter_titles) else f"Глава {i + 1}"
+                start_time = current_time * 1000000  # в микросекундах
+                f.write(f"[CHAPTER]\n")
+                f.write(f"TIMEBASE=1/1000000\n")
+                f.write(f"START={int(start_time)}\n")
+                f.write(f"END={int(start_time + duration * 1000000)}\n")
+                f.write(f"title={title}\n")
+                current_time += duration
+
+        self._check_canceled(cancel_event)
+        self._run_ffmpeg([
+            "-i", str(input_path),
+            "-i", str(metadata_file),
+            "-map_metadata", "1",
+            "-map_chapters", "1",
+            "-codec:a", "aac",
+            "-ac", "1",
+            "-b:a", f"{m4b_bitrate}k",
+            "-ar", "22050",
+            "-movflags", "+faststart",
+            "-y", str(output_path),
+        ], cancel_event=cancel_event)
+
+    def cleanup_temp_files(self, temp_dir: Path):
         if temp_dir.exists():
             shutil.rmtree(temp_dir)
             logger.debug("Временные файлы удалены: %s", temp_dir)
 
     def get_audio_duration(self, audio_path: Path) -> float:
-        """Получение длительности аудиофайла в секундах через ffprobe.
-
-        Args:
-            audio_path: Путь к аудиофайлу.
-
-        Returns:
-            Длительность в секундах.
-        """
         info = self.get_audio_info(audio_path)
         return float(info.get("duration_seconds") or 0.0)
 
     def get_audio_info(self, audio_path: Path) -> dict:
-        """Получить длительность, bitrate и sample rate через общий ffprobe."""
         empty = {
             "duration_seconds": None,
             "bitrate_bps": None,
@@ -390,10 +383,7 @@ class AudioAssembler:
             )
             data = json.loads(result.stdout)
             audio_stream = next(
-                (
-                    stream for stream in data.get("streams", [])
-                    if stream.get("codec_type") == "audio"
-                ),
+                (stream for stream in data.get("streams", []) if stream.get("codec_type") == "audio"),
                 {},
             )
             format_data = data.get("format", {})
@@ -407,20 +397,13 @@ class AudioAssembler:
                 "sample_rate": _optional_number(audio_stream.get("sample_rate")),
             }
         except sp.TimeoutExpired:
-            self._warn_audio_probe_once(
-                "timeout", "ffprobe превысил лимит времени",
-            )
+            self._warn_audio_probe_once("timeout", "ffprobe превысил лимит времени")
             return empty
         except OSError:
             self._warn_audio_probe_once("missing", "ffprobe не найден")
             return empty
-        except (
-            sp.CalledProcessError, json.JSONDecodeError,
-            AttributeError, TypeError, ValueError,
-        ) as exc:
-            self._warn_audio_probe_once(
-                type(exc).__name__, "ffprobe вернул некорректные данные",
-            )
+        except (sp.CalledProcessError, json.JSONDecodeError, AttributeError, TypeError, ValueError) as exc:
+            self._warn_audio_probe_once(type(exc).__name__, "ffprobe вернул некорректные данные")
             return empty
 
     def _warn_audio_probe_once(self, key: str, message: str) -> None:

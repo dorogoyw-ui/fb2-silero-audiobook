@@ -286,9 +286,21 @@ class SileroTTSManager(TTSBackend):
         """Выбрать устройство PyTorch один раз для всех моделей."""
         if self._device is None:
             import torch
+            import os
 
-            self._device = "cuda" if torch.cuda.is_available() else "cpu"
-            logger.info("Silero: выбрано устройство %s", self._device)
+            cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            cuda_available = torch.cuda.is_available()
+            logger.info("Silero: CUDA_AVAILABLE=%s, CUDA_VISIBLE_DEVICES='%s'", cuda_available, cuda_visible)
+
+            if cuda_available and cuda_visible != "":
+                self._device = "cuda"
+                logger.info("Silero: выбрано устройство CUDA")
+            elif cuda_available:
+                self._device = "cuda"
+                logger.info("Silero: выбрано устройство CUDA (CUDA_VISIBLE_DEVICES не задан)")
+            else:
+                self._device = "cpu"
+                logger.info("Silero: выбрано устройство CPU (CUDA недоступен)")
         return self._device
 
     async def _ensure_ru_initialized(self):
